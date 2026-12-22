@@ -400,7 +400,7 @@
     import {
       canDelete, canDeleteAlbum, canCreateAlbum, canUpload, canShare, gateAfterFailedMint,
       sortByDate, getCoverFileId, albumPhotoCount, searchableFields, shareFailureLine, outcomeUnknown,
-      failureLine, uploadFailureLine,
+      failureLine, uploadFailureLine, makeRowReader,
     } from "./logic.js";
 
     /* ─── Runtime globals ─────────────────────────────────────── */
@@ -413,7 +413,15 @@
     // its photos with it, so deleting one is offered to the same people.
     const TENANT    = { tenantKind: window.__TENANT_KIND ?? "household", isAdmin: window.__IS_ADMIN === true };
 
-    const db    = DB_URL    ? createDbHelper(DB_URL)       : async () => ({ rows: [] });
+    const hubDb = DB_URL    ? createDbHelper(DB_URL)       : async () => ({ rows: [] });
+    // Writes this page has had answered. A load notes the count when it starts and
+    // starts over if it moved: its rows were read before that write, and putting
+    // them on screen would undo it there.
+    let writes = 0;
+    async function db(sql, params) {
+      // Counted when it fails too: the answer may have been lost, not the write.
+      try { return await hubDb(sql, params); } finally { if (!/^\s*SELECT/i.test(sql)) writes++; }
+    }
     const files = FILES_URL ? createFilesHelper(FILES_URL) : null;
     const share = createShareHelper(
       window.__SHARE_CREATE_URL, window.__SHARE_REVOKE_URL, window.__SHARE_LIST_URL);
@@ -450,13 +458,23 @@ let searchQ = "";       // in-app search (see logic.js searchableFields)
     /* ─── Data loading ────────────────────────────────────────── */
     // Set when the first load failed, so the page says so instead of "No photos yet".
     let loadFailed = false;
+    const readPhotos = makeRowReader(
+      async () => (await db("SELECT id, album_id, file_id, thumb_file_id, caption, uploaded_by_id, uploaded_by_name, uploaded_at FROM app_photo_album__photos ORDER BY uploaded_at DESC")).rows,
+      async (after, limit) => (await db("SELECT id, album_id, file_id, thumb_file_id, caption, uploaded_by_id, uploaded_by_name, uploaded_at FROM app_photo_album__photos WHERE id > ? ORDER BY id LIMIT ?", [after, limit])).rows,
+    );
+    const readAlbums = makeRowReader(
+      async () => (await db("SELECT id, name, description, created_by_id, created_by_name, created_at, share_photos FROM app_photo_album__albums ORDER BY created_at DESC")).rows,
+      async (after, limit) => (await db("SELECT id, name, description, created_by_id, created_by_name, created_at, share_photos FROM app_photo_album__albums WHERE id > ? ORDER BY id LIMIT ?", [after, limit])).rows,
+    );
     async function loadData() {
-      const [{ rows: alb }, { rows: pho }] = await Promise.all([
-        db("SELECT id, name, description, created_by_id, created_by_name, created_at, share_photos FROM app_photo_album__albums ORDER BY created_at DESC"),
-        db("SELECT id, album_id, file_id, thumb_file_id, caption, uploaded_by_id, uploaded_by_name, uploaded_at FROM app_photo_album__photos ORDER BY uploaded_at DESC"),
+      const startedAt = writes;
+      const [alb, pho] = await Promise.all([
+        readAlbums(),
+        readPhotos(),
       ]);
-      albums    = alb;
-      allPhotos = pho;
+      if (writes !== startedAt) return loadData();
+      albums    = sortByDate(alb, "created_at");
+      allPhotos = sortByDate(pho);   // pages come in id order
     }
 
     /* Synchronous on purpose: this only re-slices state already in memory, and
@@ -982,7 +1000,8 @@ let searchQ = "";       // in-app search (see logic.js searchableFields)
       const name   = nameEl?.value.trim();
       if (!name) { nameEl?.focus(); return; }
 
-      const btn = modalEl?.querySelector("#al-submit");
+      const form = modalEl;
+      const btn = form?.querySelector("#al-submit");
       if (btn) { btn.disabled = true; btn.textContent = "Creating…"; }
 
       try {
@@ -999,11 +1018,12 @@ let searchQ = "";       // in-app search (see logic.js searchableFields)
         // it, but `description` is a projected column on the public share page.
         // `share_photos` is stated rather than left undefined so the gate reads
         // as closed from the same source of truth the DB default sets.
+        albums = albums.filter(a => a.id !== id);   // a load may have read it already
         albums.unshift({
           id, name, description, share_photos: "off",
           created_by_id: ME.id, created_by_name: ME.name, created_at: now,
         });
-        closeModal();
+        if (modalEl === form) closeModal();   // not another one opened since
         render();
         toast("Album created");
       } catch (e) {
